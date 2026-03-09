@@ -39,6 +39,9 @@ const decisionReason = document.getElementById("decisionReason");
 const expTotalRain = document.getElementById("expTotalRain");
 const expRainyDays = document.getElementById("expRainyDays");
 const expDrySpell = document.getElementById("expDrySpell");
+const akanCard = document.getElementById("akanCard");
+const akanText = document.getElementById("akanText");
+const voiceStatusText = document.getElementById("voiceStatusText");
 
 
 // ===== Buttons =====
@@ -47,6 +50,25 @@ const backBtn = document.getElementById("backBtn");
 const toRecommendationBtn = document.getElementById("toRecommendationBtn");
 const backToOverviewBtn = document.getElementById("backToOverviewBtn");
 const restartBtn = document.getElementById("restartBtn");
+const translateSpeakBtn = document.getElementById("translateSpeakBtn");
+const stopSpeakBtn = document.getElementById("stopSpeakBtn");
+
+let currentDecision = null;
+
+const AKAN_DECISIONS = {
+  good: {
+    title: "Dua Seesei",
+    reason: "Nsuo be tɔ, nna awia bebo  agu so yiye ko so na dua."
+  },
+  wait: {
+    title: "Twɛn Nna Kakra",
+    reason: "Osuo no reba, nanso aduaba da no nyinaa nnya mmɔden paa."
+  },
+  bad: {
+    title: "Nnua Da",
+    reason: "Osuo no sua anaa owia nna no dɔɔso ma adua ho yɛ hu."
+  }
+};
 
 // ===== Helper: show only one screen =====
 function showScreen(screenToShow) {
@@ -240,6 +262,102 @@ function getPlantingDecision(stats, crop) {
   };
 }
 
+function buildAkanRecommendation(decision, stats) {
+  const akanDecision = AKAN_DECISIONS[decision.status] || AKAN_DECISIONS.bad;
+
+  return (
+    `${akanDecision.title}. ${akanDecision.reason} ` +
+    `Osuo nyinaa: ${stats.totalRain} milimita. ` +
+    `Osutɔ nna: ${stats.rainyDays}. ` +
+    `Owia nna a ɛtoatoa so sen biara: ${stats.maxDrySpell}.`
+  );
+}
+
+function setVoiceStatus(message, state = "neutral") {
+  voiceStatusText.textContent = message;
+  voiceStatusText.classList.remove("status-info", "status-error", "status-success");
+
+  if (state === "info") {
+    voiceStatusText.classList.add("status-info");
+  } else if (state === "error") {
+    voiceStatusText.classList.add("status-error");
+  } else if (state === "success") {
+    voiceStatusText.classList.add("status-success");
+  }
+}
+
+function setSpeakingState(speaking) {
+  translateSpeakBtn.disabled = speaking;
+  translateSpeakBtn.textContent = speaking ? "Speaking..." : "Translate & Speak (Akan)";
+  stopSpeakBtn.classList.toggle("hidden", !speaking);
+}
+
+function getPreferredVoice() {
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) {
+    return null;
+  }
+
+  return (
+    voices.find((voice) => /^ak\b/i.test(voice.lang)) ||
+    voices.find((voice) => /twi/i.test(voice.lang)) ||
+    voices.find((voice) => /(ghana|akan|twi)/i.test(voice.name)) ||
+    voices.find((voice) => /^en\b/i.test(voice.lang)) ||
+    voices[0]
+  );
+}
+
+function stopSpeech() {
+  if (!("speechSynthesis" in window)) {
+    return;
+  }
+
+  window.speechSynthesis.cancel();
+  setSpeakingState(false);
+}
+
+function speakAkanText(text) {
+  if (!("speechSynthesis" in window)) {
+    setVoiceStatus("Voice is not supported in this browser.", "error");
+    return;
+  }
+
+  stopSpeech();
+
+  const utterance = new SpeechSynthesisUtterance(text);
+  const preferredVoice = getPreferredVoice();
+
+  if (preferredVoice) {
+    utterance.voice = preferredVoice;
+    utterance.lang = preferredVoice.lang;
+  } else {
+    utterance.lang = "ak-GH";
+  }
+
+  utterance.rate = 0.95;
+  utterance.pitch = 1;
+
+  utterance.onstart = () => {
+    setSpeakingState(true);
+    if (utterance.lang.toLowerCase().startsWith("ak")) {
+      setVoiceStatus("Akan voice playback started.", "success");
+    } else {
+      setVoiceStatus("Playing with closest available voice on this device.", "info");
+    }
+  };
+
+  utterance.onend = () => {
+    setSpeakingState(false);
+  };
+
+  utterance.onerror = () => {
+    setSpeakingState(false);
+    setVoiceStatus("Voice playback failed. Please try again.", "error");
+  };
+
+  window.speechSynthesis.speak(utterance);
+}
+
 
 // ===== Navigation logic =====
 
@@ -362,18 +480,45 @@ toRecommendationBtn.addEventListener("click", () => {
   expRainyDays.textContent = stats.rainyDays;
   expDrySpell.textContent = `${stats.maxDrySpell} days`;
 
+  currentDecision = decision;
+  akanText.textContent = "";
+  setVoiceStatus("");
+  setSpeakingState(false);
+  akanCard.classList.add("hidden");
+
   showScreen(screenRecommendation);
 });
 
 
 // Recommendation → Overview
 backToOverviewBtn.addEventListener("click", () => {
+  stopSpeech();
   showScreen(screenOverview);
 });
 
 // Restart → Input
 restartBtn.addEventListener("click", () => {
+  stopSpeech();
   showScreen(screenInput);
+});
+
+translateSpeakBtn.addEventListener("click", () => {
+  if (!currentDecision || !window.rainStats) {
+    setVoiceStatus("No recommendation to translate yet.", "error");
+    return;
+  }
+
+  const translatedText = buildAkanRecommendation(currentDecision, window.rainStats);
+  akanText.textContent = translatedText;
+  akanCard.classList.remove("hidden");
+
+  setVoiceStatus("Preparing voice playback...", "info");
+  speakAkanText(translatedText);
+});
+
+stopSpeakBtn.addEventListener("click", () => {
+  stopSpeech();
+  setVoiceStatus("Voice playback stopped.", "info");
 });
 
 
