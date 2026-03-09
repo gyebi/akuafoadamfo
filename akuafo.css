@@ -109,6 +109,11 @@ body {
   background: #1e4fd8;
 }
 
+.primary-btn:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
 .ghost-btn {
   background: transparent;
   border: none;
@@ -122,6 +127,19 @@ body {
   font-size: 13px;
   color: #6b7280;
   margin-top: 4px;
+  min-height: 18px;
+}
+
+.status-info {
+  color: #2563eb;
+}
+
+.status-error {
+  color: #b91c1c;
+}
+
+.status-success {
+  color: #166534;
 }
 
 /* ===== Card header ===== */

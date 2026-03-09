@@ -1,6 +1,7 @@
 const  GEO_API_URL = "https://geocoding-api.open-meteo.com/v1/search";
 
 const FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast";
+const REQUEST_TIMEOUT_MS = 12000;
 //crop rules 
 
 const cropRules = {
@@ -58,23 +59,88 @@ function showScreen(screenToShow) {
 
 
 function isValidLocation(text) {
-  return /^[a-zA-Z\s]+$/.test(text);
+  return /^[A-Za-zÀ-ÖØ-öø-ÿ .'-]{2,60}$/.test(text);
+}
+
+function setStatus(message, state = "neutral") {
+  statusText.textContent = message;
+  statusText.classList.remove("status-info", "status-error", "status-success");
+  if (state === "info") {
+    statusText.classList.add("status-info");
+  } else if (state === "error") {
+    statusText.classList.add("status-error");
+  } else if (state === "success") {
+    statusText.classList.add("status-success");
+  }
+}
+
+function setCheckingState(isChecking) {
+  checkBtn.disabled = isChecking;
+  checkBtn.textContent = isChecking ? "Checking..." : "Check planting conditions";
+}
+
+async function fetchWithTimeout(url, options = {}) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function toAppError(error, fallbackCode, fallbackMessage) {
+  if (error && error.code) {
+    return error;
+  }
+
+  if (error && error.name === "AbortError") {
+    const timeoutError = new Error("Request timed out");
+    timeoutError.code = "REQUEST_TIMEOUT";
+    return timeoutError;
+  }
+
+  const appError = new Error(fallbackMessage);
+  appError.code = fallbackCode;
+  return appError;
+}
+
+function getStatusMessageForError(error) {
+  switch (error.code) {
+    case "LOCATION_REQUIRED":
+      return "Please enter a city or town.";
+    case "LOCATION_INVALID":
+      return "Use letters, spaces, apostrophes, hyphens, or periods only.";
+    case "GEO_NOT_FOUND":
+      return "Location not found. Try a nearby city or check spelling.";
+    case "REQUEST_TIMEOUT":
+      return "The request timed out. Check your internet and try again.";
+    case "FORECAST_INVALID":
+      return "Rainfall data is unavailable for this location right now.";
+    default:
+      return "Could not fetch data right now. Please try again.";
+  }
 }
 
 async function getCoordinates(city) {
   try {
-    const response = await fetch(
+    const response = await fetchWithTimeout(
       `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=1`
     );
 
     if (!response.ok) {
-      throw new Error("Geocoding request failed");
+      const geoHttpError = new Error("Geocoding request failed");
+      geoHttpError.code = "GEO_HTTP";
+      throw geoHttpError;
     }
 
     const data = await response.json();
 
     if (!data.results || data.results.length === 0) {
-      throw new Error("Location not found");
+      const geoNotFoundError = new Error("Location not found");
+      geoNotFoundError.code = "GEO_NOT_FOUND";
+      throw geoNotFoundError;
     }
 
     const location = data.results[0];
@@ -87,7 +153,7 @@ async function getCoordinates(city) {
     };
 
   } catch (error) {
-    throw error;
+    throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location");
   }
 }
 
@@ -182,7 +248,18 @@ checkBtn.addEventListener("click", async() => {
   const location = locationInput.value.trim();
   const crop = cropSelect.value;
 
-  statusText.textContent = "Finding location...";
+  if (!location) {
+    setStatus(getStatusMessageForError({ code: "LOCATION_REQUIRED" }), "error");
+    return;
+  }
+
+  if (!isValidLocation(location)) {
+    setStatus(getStatusMessageForError({ code: "LOCATION_INVALID" }), "error");
+    return;
+  }
+
+  setCheckingState(true);
+  setStatus("Finding location...", "info");
 
   try {
     const coords = await getCoordinates(location);
@@ -190,18 +267,18 @@ checkBtn.addEventListener("click", async() => {
     overviewTitle.textContent =
       `${crop.toUpperCase()} – ${coords.name}, ${coords.country}`;
 
-        statusText.textContent = "Fetching rainfall data...";
+    setStatus("Fetching rainfall data...", "info");
 
-  const rainArray = await getRainForecast(
-    coords.latitude,
-    coords.longitude
-  );
+    const rainArray = await getRainForecast(
+      coords.latitude,
+      coords.longitude
+    );
 
-  const stats = analyzeRainfall(rainArray);
+    const stats = analyzeRainfall(rainArray);
 
-  rainTotalEl.textContent = `${stats.totalRain} mm`;
-  rainyDaysEl.textContent = stats.rainyDays;
-  maxDrySpellEl.textContent = stats.maxDrySpell;
+    rainTotalEl.textContent = `${stats.totalRain} mm`;
+    rainyDaysEl.textContent = stats.rainyDays;
+    maxDrySpellEl.textContent = stats.maxDrySpell;
 
     drawRainChart(rainArray);
 
@@ -212,10 +289,13 @@ checkBtn.addEventListener("click", async() => {
     window.rainStats = stats;
     window.dailyRain = rainArray;
 
+    setStatus("");
     showScreen(screenOverview);
 
   } catch (error) {
-    statusText.textContent = "Location not found. Please try another name.";
+    setStatus(getStatusMessageForError(error), "error");
+  } finally {
+    setCheckingState(false);
   }
 });
 
@@ -226,17 +306,26 @@ async function getRainForecast(lat, lon) {
       `${FORECAST_API_URL}?latitude=${lat}&longitude=${lon}` +
       `&daily=precipitation_sum&forecast_days=10&timezone=auto`;
 
-    const response = await fetch(url);
+    const response = await fetchWithTimeout(url);
 
     if (!response.ok) {
-      throw new Error("Forecast request failed");
+      const forecastHttpError = new Error("Forecast request failed");
+      forecastHttpError.code = "FORECAST_HTTP";
+      throw forecastHttpError;
     }
 
     const data = await response.json();
+    const rainArray = data?.daily?.precipitation_sum;
 
-    return data.daily.precipitation_sum; // array of rainfall (mm)
+    if (!Array.isArray(rainArray) || rainArray.length === 0) {
+      const invalidForecastError = new Error("Missing forecast data");
+      invalidForecastError.code = "FORECAST_INVALID";
+      throw invalidForecastError;
+    }
+
+    return rainArray; // array of rainfall (mm)
   } catch (error) {
-    throw error;
+    throw toAppError(error, "FORECAST_UNKNOWN", "Unable to fetch rainfall forecast");
   }
 }
 
