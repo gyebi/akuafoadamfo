@@ -52,11 +52,9 @@ const backToOverviewBtn = document.getElementById("backToOverviewBtn");
 const restartBtn = document.getElementById("restartBtn");
 const translateSpeakBtn = document.getElementById("translateSpeakBtn");
 const stopSpeakBtn = document.getElementById("stopSpeakBtn");
-const confirmCandidateBtn = document.getElementById("confirmCandidateBtn");
 
 let currentDecision = null;
 let currentAudio = null;
-let pendingCandidates = [];
 
 const AKAN_DECISIONS = {
   good: {
@@ -147,8 +145,6 @@ function getStatusMessageForError(error) {
       return "Town/city must use letters, spaces, apostrophes, hyphens, or periods only.";
     case "GEO_NOT_FOUND":
       return "Town/city not found in the selected country.";
-    case "CANDIDATE_REQUIRED":
-      return "Please select one town/city from the list.";
     case "REQUEST_TIMEOUT":
       return "The request timed out. Check your internet and try again.";
     case "FORECAST_INVALID":
@@ -156,52 +152,6 @@ function getStatusMessageForError(error) {
     default:
       return "Could not fetch data right now. Please try again.";
   }
-}
-
-function normalizeGeoResult(location) {
-  return {
-    latitude: location.latitude,
-    longitude: location.longitude,
-    name: location.name,
-    country: location.country,
-    admin1: location.admin1 || "",
-    admin2: location.admin2 || ""
-  };
-}
-
-function buildCandidateLabel(location) {
-  const parts = [location.name];
-  if (location.admin2) {
-    parts.push(location.admin2);
-  }
-  if (location.admin1) {
-    parts.push(location.admin1);
-  }
-  if (location.country) {
-    parts.push(location.country);
-  }
-
-  return parts.join(", ");
-}
-
-function hideCandidatePicker() {
-  candidatePicker.classList.add("hidden");
-  candidateSelect.innerHTML = "";
-  pendingCandidates = [];
-}
-
-function showCandidatePicker(candidates) {
-  candidateSelect.innerHTML = "";
-  pendingCandidates = candidates;
-
-  candidates.forEach((candidate, index) => {
-    const option = document.createElement("option");
-    option.value = String(index);
-    option.textContent = buildCandidateLabel(candidate);
-    candidateSelect.appendChild(option);
-  });
-
-  candidatePicker.classList.remove("hidden");
 }
 
 async function getCoordinates(city, countryCode) {
@@ -228,64 +178,18 @@ async function getCoordinates(city, countryCode) {
       throw geoNotFoundError;
     }
 
-    return normalizeGeoResult(data.results[0]);
+    const location = data.results[0];
+
+    return {
+      latitude: location.latitude,
+      longitude: location.longitude,
+      name: location.name,
+      country: location.country
+    };
 
   } catch (error) {
     throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location");
   }
-}
-
-async function getCoordinateCandidates(city, countryCode) {
-  try {
-    const geocodingUrl =
-      `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=8` +
-      `&countryCode=${encodeURIComponent(countryCode)}`;
-
-    const response = await fetchWithTimeout(geocodingUrl);
-
-    if (!response.ok) {
-      const candidateHttpError = new Error("Candidate geocoding request failed");
-      candidateHttpError.code = "GEO_HTTP";
-      throw candidateHttpError;
-    }
-
-    const data = await response.json();
-    if (!data.results || data.results.length === 0) {
-      return [];
-    }
-
-    return data.results.map(normalizeGeoResult);
-  } catch (error) {
-    throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location candidates");
-  }
-}
-
-async function fetchAndDisplayForecast(coords, crop, countryName) {
-  overviewTitle.textContent =
-    `${crop.toUpperCase()} – ${coords.name}, ${coords.country || countryName}`;
-
-  setStatus("Fetching rainfall data...", "info");
-
-  const rainArray = await getRainForecast(
-    coords.latitude,
-    coords.longitude
-  );
-
-  const stats = analyzeRainfall(rainArray);
-
-  rainTotalEl.textContent = `${stats.totalRain} mm`;
-  rainyDaysEl.textContent = stats.rainyDays;
-  maxDrySpellEl.textContent = stats.maxDrySpell;
-
-  drawRainChart(rainArray);
-
-  window.selectedLocation = coords;
-  window.selectedCrop = crop;
-  window.rainStats = stats;
-  window.dailyRain = rainArray;
-
-  setStatus("");
-  showScreen(screenOverview);
 }
 
 
@@ -530,30 +434,42 @@ checkBtn.addEventListener("click", async() => {
     return;
   }
 
-  hideCandidatePicker();
   setCheckingState(true);
   setStatus("Finding location...", "info");
 
   try {
     const coords = await getCoordinates(town, countryCode);
-    await fetchAndDisplayForecast(coords, crop, countryName);
+
+    overviewTitle.textContent =
+      `${crop.toUpperCase()} – ${coords.name}, ${coords.country || countryName}`;
+
+    setStatus("Fetching rainfall data...", "info");
+
+    const rainArray = await getRainForecast(
+      coords.latitude,
+      coords.longitude
+    );
+
+    const stats = analyzeRainfall(rainArray);
+
+    rainTotalEl.textContent = `${stats.totalRain} mm`;
+    rainyDaysEl.textContent = stats.rainyDays;
+    maxDrySpellEl.textContent = stats.maxDrySpell;
+
+    drawRainChart(rainArray);
+
+
+    // TEMP: store coordinates for next step
+    window.selectedLocation = coords;
+    window.selectedCrop = crop;
+    window.rainStats = stats;
+    window.dailyRain = rainArray;
+
+    setStatus("");
+    showScreen(screenOverview);
 
   } catch (error) {
-    if (error.code === "GEO_NOT_FOUND") {
-      try {
-        const candidates = await getCoordinateCandidates(town, countryCode);
-        if (candidates.length) {
-          showCandidatePicker(candidates);
-          setStatus("No exact match found. Select your town/city from the list.", "info");
-        } else {
-          setStatus(getStatusMessageForError(error), "error");
-        }
-      } catch {
-        setStatus("Could not fetch town suggestions. Please try a more specific name.", "error");
-      }
-    } else {
-      setStatus(getStatusMessageForError(error), "error");
-    }
+    setStatus(getStatusMessageForError(error), "error");
   } finally {
     setCheckingState(false);
   }
@@ -667,37 +583,12 @@ stopSpeakBtn.addEventListener("click", () => {
   setVoiceStatus("Voice playback stopped.", "info");
 });
 
-confirmCandidateBtn.addEventListener("click", async() => {
-  const selectedIndex = Number(candidateSelect.value);
-  if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= pendingCandidates.length) {
-    setStatus(getStatusMessageForError({ code: "CANDIDATE_REQUIRED" }), "error");
-    return;
-  }
-
-  const selectedCandidate = pendingCandidates[selectedIndex];
-  const countryName = countrySelect.options[countrySelect.selectedIndex]?.text || "";
-  const crop = cropSelect.value;
-
-  setCheckingState(true);
-  setStatus("Using selected town/city...", "info");
-  try {
-    await fetchAndDisplayForecast(selectedCandidate, crop, countryName);
-    hideCandidatePicker();
-  } catch (error) {
-    setStatus(getStatusMessageForError(error), "error");
-  } finally {
-    setCheckingState(false);
-  }
-});
-
 
 // ===== Input fields =====
 const countrySelect = document.getElementById("countrySelect");
 const townInput = document.getElementById("townInput");
 const cropSelect = document.getElementById("cropSelect");
 const statusText = document.getElementById("statusText");
-const candidatePicker = document.getElementById("candidatePicker");
-const candidateSelect = document.getElementById("candidateSelect");
 
 // ===== Overview placeholders =====
 const overviewTitle = document.getElementById("overviewTitle");
