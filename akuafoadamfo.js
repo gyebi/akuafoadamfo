@@ -55,6 +55,9 @@ const stopSpeakBtn = document.getElementById("stopSpeakBtn");
 
 let currentDecision = null;
 let currentAudio = null;
+let townSuggestions = new Map();
+let townSuggestionCountryCode = "";
+let townSuggestionsListEl = null;
 
 const AKAN_DECISIONS = {
   good: {
@@ -190,6 +193,100 @@ async function getCoordinates(city, countryCode) {
   } catch (error) {
     throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location");
   }
+}
+
+function normalizeGeoResult(location) {
+  return {
+    latitude: location.latitude,
+    longitude: location.longitude,
+    name: location.name,
+    country: location.country,
+    admin1: location.admin1 || "",
+    admin2: location.admin2 || ""
+  };
+}
+
+async function getCoordinateCandidates(city, countryCode) {
+  try {
+    const geocodingUrl =
+      `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=8` +
+      `&countryCode=${encodeURIComponent(countryCode)}`;
+
+    const response = await fetchWithTimeout(geocodingUrl);
+
+    if (!response.ok) {
+      const candidateHttpError = new Error("Candidate geocoding request failed");
+      candidateHttpError.code = "GEO_HTTP";
+      throw candidateHttpError;
+    }
+
+    const data = await response.json();
+    if (!data.results || data.results.length === 0) {
+      return [];
+    }
+
+    return data.results.map(normalizeGeoResult);
+  } catch (error) {
+    throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location candidates");
+  }
+}
+
+function buildCandidateLabel(location) {
+  const parts = [location.name];
+  if (location.admin2) {
+    parts.push(location.admin2);
+  }
+  if (location.admin1) {
+    parts.push(location.admin1);
+  }
+  return parts.join(", ");
+}
+
+function ensureTownSuggestionsList() {
+  if (townSuggestionsListEl) {
+    return;
+  }
+
+  townSuggestionsListEl = document.createElement("datalist");
+  townSuggestionsListEl.id = "townSuggestions";
+  document.body.appendChild(townSuggestionsListEl);
+}
+
+function clearTownSuggestions() {
+  townSuggestions.clear();
+  townSuggestionCountryCode = "";
+
+  if (townSuggestionsListEl) {
+    townSuggestionsListEl.innerHTML = "";
+  }
+
+  townInput.removeAttribute("list");
+}
+
+function showTownSuggestions(candidates, countryCode) {
+  ensureTownSuggestionsList();
+  townSuggestionsListEl.innerHTML = "";
+  townSuggestions.clear();
+  townSuggestionCountryCode = countryCode;
+
+  candidates.forEach((candidate) => {
+    const label = buildCandidateLabel(candidate);
+    townSuggestions.set(label.toLowerCase(), candidate);
+
+    const option = document.createElement("option");
+    option.value = label;
+    townSuggestionsListEl.appendChild(option);
+  });
+
+  townInput.setAttribute("list", "townSuggestions");
+}
+
+function getSelectedTownSuggestion(townText, countryCode) {
+  if (!townText || countryCode !== townSuggestionCountryCode) {
+    return null;
+  }
+
+  return townSuggestions.get(townText.toLowerCase()) || null;
 }
 
 
@@ -417,6 +514,7 @@ checkBtn.addEventListener("click", async() => {
   const countryCode = countrySelect.value;
   const countryName = countrySelect.options[countrySelect.selectedIndex]?.text || "";
   const town = townInput.value.trim();
+  const selectedSuggestion = getSelectedTownSuggestion(town, countryCode);
   const crop = cropSelect.value;
 
   if (!countryCode) {
@@ -429,7 +527,7 @@ checkBtn.addEventListener("click", async() => {
     return;
   }
 
-  if (!isValidTown(town)) {
+  if (!selectedSuggestion && !isValidTown(town)) {
     setStatus(getStatusMessageForError({ code: "TOWN_INVALID" }), "error");
     return;
   }
@@ -438,7 +536,10 @@ checkBtn.addEventListener("click", async() => {
   setStatus("Finding location...", "info");
 
   try {
-    const coords = await getCoordinates(town, countryCode);
+    const coords = selectedSuggestion || await getCoordinates(town, countryCode);
+
+    clearTownSuggestions();
+    townInput.value = coords.name;
 
     overviewTitle.textContent =
       `${crop.toUpperCase()} – ${coords.name}, ${coords.country || countryName}`;
@@ -469,7 +570,23 @@ checkBtn.addEventListener("click", async() => {
     showScreen(screenOverview);
 
   } catch (error) {
-    setStatus(getStatusMessageForError(error), "error");
+    if (!selectedSuggestion && error.code === "GEO_NOT_FOUND") {
+      try {
+        const candidates = await getCoordinateCandidates(town, countryCode);
+        if (candidates.length > 0) {
+          showTownSuggestions(candidates, countryCode);
+          setStatus("No exact match found. Pick a suggestion, then tap check again.", "info");
+          townInput.focus();
+        } else {
+          clearTownSuggestions();
+          setStatus(getStatusMessageForError(error), "error");
+        }
+      } catch {
+        setStatus("Could not fetch town suggestions. Please try again.", "error");
+      }
+    } else {
+      setStatus(getStatusMessageForError(error), "error");
+    }
   } finally {
     setCheckingState(false);
   }
@@ -592,3 +709,7 @@ const statusText = document.getElementById("statusText");
 
 // ===== Overview placeholders =====
 const overviewTitle = document.getElementById("overviewTitle");
+
+countrySelect.addEventListener("change", () => {
+  clearTownSuggestions();
+});
