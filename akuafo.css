@@ -75,6 +75,15 @@ body {
   gap: 14px;
 }
 
+.town-row {
+  display: flex;
+  gap: 8px;
+}
+
+.town-row .input {
+  flex: 1;
+}
+
 .label {
   font-size: 13px;
   font-weight: 600;
@@ -139,6 +148,23 @@ body {
 }
 
 .secondary-btn:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.inline-check-btn {
+  border: 1px solid #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-radius: 12px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.inline-check-btn:disabled {
   opacity: 0.7;
   cursor: not-allowed;
 }

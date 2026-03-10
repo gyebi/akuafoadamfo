@@ -2,6 +2,7 @@ const  GEO_API_URL = "https://geocoding-api.open-meteo.com/v1/search";
 
 const FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast";
 const REQUEST_TIMEOUT_MS = 12000;
+const GHANA_LOCAL_AREAS_PATH = "assets/ghana-districts.json";
 //crop rules 
 
 const cropRules = {
@@ -52,9 +53,16 @@ const backToOverviewBtn = document.getElementById("backToOverviewBtn");
 const restartBtn = document.getElementById("restartBtn");
 const translateSpeakBtn = document.getElementById("translateSpeakBtn");
 const stopSpeakBtn = document.getElementById("stopSpeakBtn");
+const checkTownBtn = document.getElementById("checkTownBtn");
 
 let currentDecision = null;
 let currentAudio = null;
+let ghanaLocalAreas = [];
+let ghanaLocalAreaSet = new Set();
+let ghanaLocalAreasPromise = null;
+let townSuggestionMap = new Map();
+let townSuggestionsEl = null;
+let townInputDebounceId = null;
 
 const AKAN_DECISIONS = {
   good: {
@@ -108,6 +116,11 @@ function setCheckingState(isChecking) {
   checkBtn.textContent = isChecking ? "Checking..." : "Check planting conditions";
 }
 
+function setTownCheckingState(isChecking) {
+  checkTownBtn.disabled = isChecking;
+  checkTownBtn.textContent = isChecking ? "Checking..." : "Check town";
+}
+
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -145,6 +158,8 @@ function getStatusMessageForError(error) {
       return "Town/city must use letters, spaces, apostrophes, hyphens, or periods only.";
     case "GEO_NOT_FOUND":
       return "Town/city not found in the selected country.";
+    case "GH_LOCAL_AREA_NOT_FOUND":
+      return "No exact Ghana area match. Select a closest option in the town field.";
     case "REQUEST_TIMEOUT":
       return "The request timed out. Check your internet and try again.";
     case "FORECAST_INVALID":
@@ -154,38 +169,201 @@ function getStatusMessageForError(error) {
   }
 }
 
+function normalizeLookupText(text) {
+  return String(text)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function ensureGhanaLocalAreasLoaded() {
+  if (ghanaLocalAreas.length > 0) {
+    return;
+  }
+
+  if (!ghanaLocalAreasPromise) {
+    ghanaLocalAreasPromise = fetch(GHANA_LOCAL_AREAS_PATH)
+      .then((response) => {
+        if (!response.ok) {
+          throw new Error("Failed to load Ghana local areas");
+        }
+        return response.json();
+      })
+      .then((areas) => {
+        ghanaLocalAreas = Array.isArray(areas) ? areas : [];
+        ghanaLocalAreaSet = new Set(ghanaLocalAreas.map(normalizeLookupText));
+      });
+  }
+
+  await ghanaLocalAreasPromise;
+}
+
+function ensureTownSuggestionsList() {
+  if (townSuggestionsEl) {
+    return;
+  }
+
+  townSuggestionsEl = document.createElement("datalist");
+  townSuggestionsEl.id = "townSuggestions";
+  document.body.appendChild(townSuggestionsEl);
+}
+
+function clearTownSuggestions() {
+  townSuggestionMap.clear();
+  if (townSuggestionsEl) {
+    townSuggestionsEl.innerHTML = "";
+  }
+  townInput.removeAttribute("list");
+}
+
+function showTownSuggestions(options) {
+  ensureTownSuggestionsList();
+  townSuggestionMap.clear();
+  townSuggestionsEl.innerHTML = "";
+
+  options.forEach((name) => {
+    townSuggestionMap.set(name.toLowerCase(), name);
+    const option = document.createElement("option");
+    option.value = name;
+    townSuggestionsEl.appendChild(option);
+  });
+
+  townInput.setAttribute("list", "townSuggestions");
+}
+
+function getSelectedTownSuggestion(townText) {
+  if (!townText) {
+    return null;
+  }
+  return townSuggestionMap.get(townText.toLowerCase()) || null;
+}
+
+function getClosestGhanaAreaMatches(input, maxMatches = 8) {
+  const query = normalizeLookupText(input);
+  if (!query) {
+    return [];
+  }
+
+  const startsWith = [];
+  const includes = [];
+
+  ghanaLocalAreas.forEach((area) => {
+    const normalized = normalizeLookupText(area);
+    if (normalized.startsWith(query)) {
+      startsWith.push(area);
+    } else if (normalized.includes(query)) {
+      includes.push(area);
+    }
+  });
+
+  return [...startsWith, ...includes].slice(0, maxMatches);
+}
+
+async function updateTownSuggestionsFromTyping() {
+  const countryCode = countrySelect.value;
+  const town = townInput.value.trim();
+
+  if (!town || town.length < 2) {
+    clearTownSuggestions();
+    return;
+  }
+
+  if (!isValidTown(town)) {
+    clearTownSuggestions();
+    return;
+  }
+
+  if (countryCode !== "GH") {
+    clearTownSuggestions();
+    return;
+  }
+
+  try {
+    await ensureGhanaLocalAreasLoaded();
+    const closest = getClosestGhanaAreaMatches(town);
+
+    if (closest.length > 0) {
+      showTownSuggestions(closest);
+    } else {
+      clearTownSuggestions();
+    }
+  } catch {
+    clearTownSuggestions();
+  }
+}
+
+function mapGeoLocation(location) {
+  return {
+    latitude: location.latitude,
+    longitude: location.longitude,
+    name: location.name,
+    country: location.country,
+    admin2: location.admin2 || ""
+  };
+}
+
+async function fetchGeocodeCandidates(query, countryCode, count = 10) {
+  const geocodingUrl =
+    `${GEO_API_URL}?name=${encodeURIComponent(query)}&count=${count}` +
+    `&countryCode=${encodeURIComponent(countryCode)}`;
+
+  const response = await fetchWithTimeout(geocodingUrl);
+  if (!response.ok) {
+    const geoHttpError = new Error("Geocoding request failed");
+    geoHttpError.code = "GEO_HTTP";
+    throw geoHttpError;
+  }
+
+  const data = await response.json();
+  if (!data.results || data.results.length === 0) {
+    return [];
+  }
+
+  return data.results.map(mapGeoLocation);
+}
+
 async function getCoordinates(city, countryCode) {
   try {
-    const geocodingUrl =
-      `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=1` +
-      `&countryCode=${encodeURIComponent(countryCode)}`;
+    const normalizedInput = normalizeLookupText(city);
+    let candidates = await fetchGeocodeCandidates(city, countryCode);
 
-    const response = await fetchWithTimeout(
-      geocodingUrl
-    );
-
-    if (!response.ok) {
-      const geoHttpError = new Error("Geocoding request failed");
-      geoHttpError.code = "GEO_HTTP";
-      throw geoHttpError;
+    if (countryCode === "GH" && candidates.length === 0) {
+      const baseName = city.replace(/\b(East|West|North|South)\b/gi, "").trim();
+      if (baseName && normalizeLookupText(baseName) !== normalizedInput) {
+        const fallbackQueries = [baseName, `Big ${baseName}`, `New ${baseName}`];
+        for (const fallbackQuery of fallbackQueries) {
+          candidates = await fetchGeocodeCandidates(fallbackQuery, countryCode);
+          if (candidates.length > 0) {
+            break;
+          }
+        }
+      }
     }
 
-    const data = await response.json();
-
-    if (!data.results || data.results.length === 0) {
+    if (candidates.length === 0) {
       const geoNotFoundError = new Error("Location not found");
       geoNotFoundError.code = "GEO_NOT_FOUND";
       throw geoNotFoundError;
     }
 
-    const location = data.results[0];
+    if (countryCode === "GH") {
+      const admin2Match = candidates.find((candidate) =>
+        normalizeLookupText(candidate.admin2) === normalizedInput
+      );
+      if (admin2Match) {
+        return admin2Match;
+      }
+    }
 
-    return {
-      latitude: location.latitude,
-      longitude: location.longitude,
-      name: location.name,
-      country: location.country
-    };
+    const nameMatch = candidates.find((candidate) =>
+      normalizeLookupText(candidate.name) === normalizedInput
+    );
+    if (nameMatch) {
+      return nameMatch;
+    }
+
+    return candidates[0];
 
   } catch (error) {
     throw toAppError(error, "GEO_UNKNOWN", "Unable to resolve location");
@@ -416,7 +594,8 @@ function speakAkanBrowserFallback(text) {
 checkBtn.addEventListener("click", async() => {
   const countryCode = countrySelect.value;
   const countryName = countrySelect.options[countrySelect.selectedIndex]?.text || "";
-  const town = townInput.value.trim();
+  let town = townInput.value.trim();
+  const selectedTownSuggestion = getSelectedTownSuggestion(town);
   const crop = cropSelect.value;
 
   if (!countryCode) {
@@ -429,7 +608,7 @@ checkBtn.addEventListener("click", async() => {
     return;
   }
 
-  if (!isValidTown(town)) {
+  if (!selectedTownSuggestion && !isValidTown(town)) {
     setStatus(getStatusMessageForError({ code: "TOWN_INVALID" }), "error");
     return;
   }
@@ -438,7 +617,34 @@ checkBtn.addEventListener("click", async() => {
   setStatus("Finding location...", "info");
 
   try {
+    if (countryCode === "GH") {
+      await ensureGhanaLocalAreasLoaded();
+      const selectedOrTypedTown = selectedTownSuggestion || town;
+      const normalizedTown = normalizeLookupText(selectedOrTypedTown);
+
+      if (!ghanaLocalAreaSet.has(normalizedTown)) {
+        const closest = getClosestGhanaAreaMatches(selectedOrTypedTown);
+        if (closest.length > 0) {
+          showTownSuggestions(closest);
+        } else {
+          clearTownSuggestions();
+        }
+        setStatus(getStatusMessageForError({ code: "GH_LOCAL_AREA_NOT_FOUND" }), "error");
+        townInput.focus();
+        return;
+      }
+
+      town = selectedOrTypedTown;
+      townInput.value = town;
+      clearTownSuggestions();
+    }
+
     const coords = await getCoordinates(town, countryCode);
+    if (countryCode === "GH" && coords.admin2) {
+      townInput.value = coords.admin2;
+    } else {
+      townInput.value = coords.name;
+    }
 
     overviewTitle.textContent =
       `${crop.toUpperCase()} – ${coords.name}, ${coords.country || countryName}`;
@@ -472,6 +678,68 @@ checkBtn.addEventListener("click", async() => {
     setStatus(getStatusMessageForError(error), "error");
   } finally {
     setCheckingState(false);
+  }
+});
+
+checkTownBtn.addEventListener("click", async() => {
+  const countryCode = countrySelect.value;
+  const countryName = countrySelect.options[countrySelect.selectedIndex]?.text || "";
+  let town = townInput.value.trim();
+  const selectedTownSuggestion = getSelectedTownSuggestion(town);
+
+  if (!countryCode) {
+    setStatus(getStatusMessageForError({ code: "COUNTRY_REQUIRED" }), "error");
+    return;
+  }
+
+  if (!town) {
+    setStatus(getStatusMessageForError({ code: "TOWN_REQUIRED" }), "error");
+    return;
+  }
+
+  if (!selectedTownSuggestion && !isValidTown(town)) {
+    setStatus(getStatusMessageForError({ code: "TOWN_INVALID" }), "error");
+    return;
+  }
+
+  setTownCheckingState(true);
+  setStatus("Checking town...", "info");
+
+  try {
+    if (countryCode === "GH") {
+      await ensureGhanaLocalAreasLoaded();
+      const selectedOrTypedTown = selectedTownSuggestion || town;
+      const normalizedTown = normalizeLookupText(selectedOrTypedTown);
+
+      if (!ghanaLocalAreaSet.has(normalizedTown)) {
+        const closest = getClosestGhanaAreaMatches(selectedOrTypedTown);
+        if (closest.length > 0) {
+          showTownSuggestions(closest);
+        } else {
+          clearTownSuggestions();
+        }
+        setStatus(getStatusMessageForError({ code: "GH_LOCAL_AREA_NOT_FOUND" }), "error");
+        townInput.focus();
+        return;
+      }
+
+      town = selectedOrTypedTown;
+      townInput.value = town;
+      clearTownSuggestions();
+    }
+
+    const coords = await getCoordinates(town, countryCode);
+    if (countryCode === "GH" && coords.admin2) {
+      townInput.value = coords.admin2;
+    } else {
+      townInput.value = coords.name;
+    }
+
+    setStatus(`Town found: ${townInput.value}, ${coords.country || countryName}.`, "success");
+  } catch (error) {
+    setStatus(getStatusMessageForError(error), "error");
+  } finally {
+    setTownCheckingState(false);
   }
 });
 
@@ -592,3 +860,17 @@ const statusText = document.getElementById("statusText");
 
 // ===== Overview placeholders =====
 const overviewTitle = document.getElementById("overviewTitle");
+
+countrySelect.addEventListener("change", () => {
+  clearTownSuggestions();
+});
+
+townInput.addEventListener("input", () => {
+  if (townInputDebounceId) {
+    clearTimeout(townInputDebounceId);
+  }
+
+  townInputDebounceId = setTimeout(() => {
+    updateTownSuggestionsFromTyping();
+  }, 250);
+});
