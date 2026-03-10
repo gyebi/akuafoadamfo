@@ -54,6 +54,7 @@ const translateSpeakBtn = document.getElementById("translateSpeakBtn");
 const stopSpeakBtn = document.getElementById("stopSpeakBtn");
 
 let currentDecision = null;
+let currentAudio = null;
 
 const AKAN_DECISIONS = {
   good: {
@@ -70,6 +71,12 @@ const AKAN_DECISIONS = {
   }
 };
 
+const AKAN_AUDIO_BY_STATUS = {
+  good: "assets/akan-audio/plant-now.mp3",
+  wait: "assets/akan-audio/wait-few-days.mp3",
+  bad: "assets/akan-audio/do-not-plant-yet.mp3"
+};
+
 // ===== Helper: show only one screen =====
 function showScreen(screenToShow) {
   screenInput.classList.add("hidden");
@@ -80,7 +87,7 @@ function showScreen(screenToShow) {
 }
 
 
-function isValidLocation(text) {
+function isValidTown(text) {
   return /^[A-Za-zÀ-ÖØ-öø-ÿ .'-]{2,60}$/.test(text);
 }
 
@@ -130,12 +137,14 @@ function toAppError(error, fallbackCode, fallbackMessage) {
 
 function getStatusMessageForError(error) {
   switch (error.code) {
-    case "LOCATION_REQUIRED":
-      return "Please enter a city or town.";
-    case "LOCATION_INVALID":
-      return "Use letters, spaces, apostrophes, hyphens, or periods only.";
+    case "COUNTRY_REQUIRED":
+      return "Please select a country.";
+    case "TOWN_REQUIRED":
+      return "Please enter a town or city.";
+    case "TOWN_INVALID":
+      return "Town/city must use letters, spaces, apostrophes, hyphens, or periods only.";
     case "GEO_NOT_FOUND":
-      return "Location not found. Try a nearby city or check spelling.";
+      return "Town/city not found in the selected country.";
     case "REQUEST_TIMEOUT":
       return "The request timed out. Check your internet and try again.";
     case "FORECAST_INVALID":
@@ -145,10 +154,14 @@ function getStatusMessageForError(error) {
   }
 }
 
-async function getCoordinates(city) {
+async function getCoordinates(city, countryCode) {
   try {
+    const geocodingUrl =
+      `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=1` +
+      `&countryCode=${encodeURIComponent(countryCode)}`;
+
     const response = await fetchWithTimeout(
-      `${GEO_API_URL}?name=${encodeURIComponent(city)}&count=1`
+      geocodingUrl
     );
 
     if (!response.ok) {
@@ -308,7 +321,14 @@ function getPreferredVoice() {
 }
 
 function stopSpeech() {
+  if (currentAudio) {
+    currentAudio.pause();
+    currentAudio.currentTime = 0;
+    currentAudio = null;
+  }
+
   if (!("speechSynthesis" in window)) {
+    setSpeakingState(false);
     return;
   }
 
@@ -316,9 +336,44 @@ function stopSpeech() {
   setSpeakingState(false);
 }
 
-function speakAkanText(text) {
+async function playRecordedAkanAudio(status) {
+  const audioPath = AKAN_AUDIO_BY_STATUS[status];
+  if (!audioPath) {
+    throw new Error("No Akan audio path configured");
+  }
+
+  stopSpeech();
+  setSpeakingState(true);
+  setVoiceStatus("Loading recorded Akan voice...", "info");
+
+  const audio = new Audio(audioPath);
+  currentAudio = audio;
+
+  await new Promise((resolve, reject) => {
+    audio.oncanplaythrough = () => resolve();
+    audio.onerror = () => reject(new Error("Akan recording is missing or unreadable"));
+    audio.load();
+  });
+
+  audio.onended = () => {
+    currentAudio = null;
+    setSpeakingState(false);
+    setVoiceStatus("Recorded Akan playback completed.", "success");
+  };
+
+  audio.onerror = () => {
+    currentAudio = null;
+    setSpeakingState(false);
+    setVoiceStatus("Could not play recorded Akan audio.", "error");
+  };
+
+  await audio.play();
+  setVoiceStatus("Playing recorded Akan voice.", "success");
+}
+
+function speakAkanBrowserFallback(text) {
   if (!("speechSynthesis" in window)) {
-    setVoiceStatus("Voice is not supported in this browser.", "error");
+    setVoiceStatus("Recorded audio is missing and browser voice is unavailable.", "error");
     return;
   }
 
@@ -339,11 +394,7 @@ function speakAkanText(text) {
 
   utterance.onstart = () => {
     setSpeakingState(true);
-    if (utterance.lang.toLowerCase().startsWith("ak")) {
-      setVoiceStatus("Akan voice playback started.", "success");
-    } else {
-      setVoiceStatus("Playing with closest available voice on this device.", "info");
-    }
+    setVoiceStatus("Recorded audio missing. Using closest device voice.", "info");
   };
 
   utterance.onend = () => {
@@ -352,7 +403,7 @@ function speakAkanText(text) {
 
   utterance.onerror = () => {
     setSpeakingState(false);
-    setVoiceStatus("Voice playback failed. Please try again.", "error");
+    setVoiceStatus("Browser voice playback failed. Please try again.", "error");
   };
 
   window.speechSynthesis.speak(utterance);
@@ -363,16 +414,23 @@ function speakAkanText(text) {
 
 // Input → Overview
 checkBtn.addEventListener("click", async() => {
-  const location = locationInput.value.trim();
+  const countryCode = countrySelect.value;
+  const countryName = countrySelect.options[countrySelect.selectedIndex]?.text || "";
+  const town = townInput.value.trim();
   const crop = cropSelect.value;
 
-  if (!location) {
-    setStatus(getStatusMessageForError({ code: "LOCATION_REQUIRED" }), "error");
+  if (!countryCode) {
+    setStatus(getStatusMessageForError({ code: "COUNTRY_REQUIRED" }), "error");
     return;
   }
 
-  if (!isValidLocation(location)) {
-    setStatus(getStatusMessageForError({ code: "LOCATION_INVALID" }), "error");
+  if (!town) {
+    setStatus(getStatusMessageForError({ code: "TOWN_REQUIRED" }), "error");
+    return;
+  }
+
+  if (!isValidTown(town)) {
+    setStatus(getStatusMessageForError({ code: "TOWN_INVALID" }), "error");
     return;
   }
 
@@ -380,10 +438,10 @@ checkBtn.addEventListener("click", async() => {
   setStatus("Finding location...", "info");
 
   try {
-    const coords = await getCoordinates(location);
+    const coords = await getCoordinates(town, countryCode);
 
     overviewTitle.textContent =
-      `${crop.toUpperCase()} – ${coords.name}, ${coords.country}`;
+      `${crop.toUpperCase()} – ${coords.name}, ${coords.country || countryName}`;
 
     setStatus("Fetching rainfall data...", "info");
 
@@ -502,7 +560,7 @@ restartBtn.addEventListener("click", () => {
   showScreen(screenInput);
 });
 
-translateSpeakBtn.addEventListener("click", () => {
+translateSpeakBtn.addEventListener("click", async() => {
   if (!currentDecision || !window.rainStats) {
     setVoiceStatus("No recommendation to translate yet.", "error");
     return;
@@ -513,7 +571,11 @@ translateSpeakBtn.addEventListener("click", () => {
   akanCard.classList.remove("hidden");
 
   setVoiceStatus("Preparing voice playback...", "info");
-  speakAkanText(translatedText);
+  try {
+    await playRecordedAkanAudio(currentDecision.status);
+  } catch (_error) {
+    speakAkanBrowserFallback(translatedText);
+  }
 });
 
 stopSpeakBtn.addEventListener("click", () => {
@@ -523,7 +585,8 @@ stopSpeakBtn.addEventListener("click", () => {
 
 
 // ===== Input fields =====
-const locationInput = document.getElementById("locationInput");
+const countrySelect = document.getElementById("countrySelect");
+const townInput = document.getElementById("townInput");
 const cropSelect = document.getElementById("cropSelect");
 const statusText = document.getElementById("statusText");
 
