@@ -54,6 +54,7 @@ const restartBtn = document.getElementById("restartBtn");
 const translateSpeakBtn = document.getElementById("translateSpeakBtn");
 const stopSpeakBtn = document.getElementById("stopSpeakBtn");
 const checkTownBtn = document.getElementById("checkTownBtn");
+const gpsBtn = document.getElementById("gpsBtn");
 
 let currentDecision = null;
 let currentAudio = null;
@@ -63,6 +64,8 @@ let ghanaLocalAreasPromise = null;
 let townSuggestionMap = new Map();
 let townSuggestionsEl = null;
 let townInputDebounceId = null;
+let gpsModeEnabled = false;
+let gpsCoordinates = null;
 
 const AKAN_DECISIONS = {
   good: {
@@ -119,6 +122,29 @@ function setCheckingState(isChecking) {
 function setTownCheckingState(isChecking) {
   checkTownBtn.disabled = isChecking;
   checkTownBtn.textContent = isChecking ? "Checking..." : "Check town";
+}
+
+function formatCoordinate(value) {
+  return Number(value).toFixed(5);
+}
+
+function setManualInputsDisabled(disabled) {
+  countrySelect.disabled = disabled;
+  townInput.disabled = disabled;
+  checkTownBtn.disabled = disabled;
+  cropSelect.disabled = disabled;
+}
+
+function setGpsMode(enabled, coords = null) {
+  gpsModeEnabled = enabled;
+  gpsCoordinates = enabled ? coords : null;
+  setManualInputsDisabled(enabled);
+
+  if (enabled && coords) {
+    gpsBtn.textContent = `GPS: ${formatCoordinate(coords.latitude)}, ${formatCoordinate(coords.longitude)} (tap to reset)`;
+  } else {
+    gpsBtn.textContent = "Use GPS location";
+  }
 }
 
 async function fetchWithTimeout(url, options = {}) {
@@ -598,6 +624,57 @@ checkBtn.addEventListener("click", async() => {
   const selectedTownSuggestion = getSelectedTownSuggestion(town);
   const crop = cropSelect.value;
 
+  if (gpsModeEnabled) {
+    if (!gpsCoordinates) {
+      setStatus("GPS coordinates are not available. Tap Use GPS location again.", "error");
+      return;
+    }
+
+    setCheckingState(true);
+    setStatus("Using GPS coordinates...", "info");
+    try {
+      const coords = {
+        latitude: gpsCoordinates.latitude,
+        longitude: gpsCoordinates.longitude,
+        name: "GPS Location",
+        country: "",
+        admin2: ""
+      };
+
+      overviewTitle.textContent =
+        `${crop.toUpperCase()} – GPS (${formatCoordinate(coords.latitude)}, ${formatCoordinate(coords.longitude)})`;
+
+      setStatus("Fetching rainfall data...", "info");
+
+      const rainArray = await getRainForecast(
+        coords.latitude,
+        coords.longitude
+      );
+
+      const stats = analyzeRainfall(rainArray);
+
+      rainTotalEl.textContent = `${stats.totalRain} mm`;
+      rainyDaysEl.textContent = stats.rainyDays;
+      maxDrySpellEl.textContent = stats.maxDrySpell;
+
+      drawRainChart(rainArray);
+
+      window.selectedLocation = coords;
+      window.selectedCrop = crop;
+      window.rainStats = stats;
+      window.dailyRain = rainArray;
+
+      setStatus("");
+      showScreen(screenOverview);
+    } catch (error) {
+      setStatus(getStatusMessageForError(error), "error");
+    } finally {
+      setCheckingState(false);
+    }
+
+    return;
+  }
+
   if (!countryCode) {
     setStatus(getStatusMessageForError({ code: "COUNTRY_REQUIRED" }), "error");
     return;
@@ -741,6 +818,55 @@ checkTownBtn.addEventListener("click", async() => {
   } finally {
     setTownCheckingState(false);
   }
+});
+
+gpsBtn.addEventListener("click", () => {
+  if (gpsModeEnabled) {
+    setGpsMode(false);
+    setStatus("GPS mode turned off. Manual inputs are active.", "info");
+    return;
+  }
+
+  if (!("geolocation" in navigator)) {
+    setStatus("GPS is not supported on this device/browser.", "error");
+    return;
+  }
+
+  gpsBtn.disabled = true;
+  gpsBtn.textContent = "Detecting GPS...";
+  setStatus("Requesting GPS location...", "info");
+
+  navigator.geolocation.getCurrentPosition(
+    (position) => {
+      gpsBtn.disabled = false;
+      const coords = {
+        latitude: position.coords.latitude,
+        longitude: position.coords.longitude
+      };
+      clearTownSuggestions();
+      setGpsMode(true, coords);
+      setStatus("GPS location captured. Manual inputs are now inactive.", "success");
+    },
+    (error) => {
+      gpsBtn.disabled = false;
+      gpsBtn.textContent = "Use GPS location";
+
+      if (error.code === error.PERMISSION_DENIED) {
+        setStatus("GPS permission denied. Allow location access and try again.", "error");
+      } else if (error.code === error.POSITION_UNAVAILABLE) {
+        setStatus("GPS position unavailable. Move to an open area and try again.", "error");
+      } else if (error.code === error.TIMEOUT) {
+        setStatus("GPS request timed out. Please try again.", "error");
+      } else {
+        setStatus("Could not get GPS location right now.", "error");
+      }
+    },
+    {
+      enableHighAccuracy: true,
+      timeout: 12000,
+      maximumAge: 0
+    }
+  );
 });
 
 
