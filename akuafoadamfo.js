@@ -70,7 +70,7 @@ let gpsCoordinates = null;
 const AKAN_DECISIONS = {
   good: {
     title: "Dua Seesei",
-    reason: "Nsuo be tɔ, nna awia bebo  agu so yiye ko so na dua."
+    reason: "Nsuo be tɔ, nna awia bebɔ agu so yiye ko so na dua."
   },
   wait: {
     title: "Twɛn Nna Kakra",
